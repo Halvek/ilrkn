@@ -19,7 +19,7 @@
 set -euo pipefail
 
 APP="ilrkn"
-APP_VERSION="1.0.0"
+APP_VERSION="1.1.0"
 REPO_URL="${REPO_URL:-https://github.com/Halvek/ilrkn.git}"
 
 INSTALL_DIR="${INSTALL_DIR:-/opt/srvbot}"
@@ -51,6 +51,8 @@ DRY_RUN=0
 FORCE=0
 ASSUME_YES=0
 SHOW_HELP=0
+WIZARD=0
+CHOICE=0
 
 # Parameters (flags or environment).
 BOT_TOKEN="${BOT_TOKEN:-}"
@@ -74,11 +76,24 @@ IFS=$' \t\n'
 # --------------------------------------------------------------------------- #
 # Logging and helpers
 # --------------------------------------------------------------------------- #
+redact() {
+  local line="$*"
+  if [ -n "${BOT_TOKEN:-}" ]; then
+    line="${line//$BOT_TOKEN/<hidden>}"
+  fi
+  if [ -n "${CF_TUNNEL_TOKEN:-}" ]; then
+    line="${line//$CF_TUNNEL_TOKEN/<hidden>}"
+  fi
+  printf '%s' "$line"
+}
+
 log() {
+  local line
+  line="$(redact "$*")"
   if [ "$DRY_RUN" = "1" ]; then
-    printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" >&2
+    printf '%s %s\n' "$(date '+%H:%M:%S')" "$line" >&2
   else
-    printf '%s %s\n' "$(date '+%H:%M:%S')" "$*" | tee -a "$LOG_FILE" >&2
+    printf '%s %s\n' "$(date '+%H:%M:%S')" "$line" | tee -a "$LOG_FILE" >&2
   fi
 }
 
@@ -91,6 +106,18 @@ run() {
     return 0
   fi
   log "+ $*"
+  "$@"
+}
+
+# Like run(), but never writes the actual argument (a secret) to the log.
+run_secret() {
+  local label="$1"
+  shift
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry-run] $label"
+    return 0
+  fi
+  log "+ $label"
   "$@"
 }
 
@@ -194,6 +221,238 @@ confirm() {
   esac
 }
 
+# --------------------------------------------------------------------------- #
+# Interactive wizard helpers
+# --------------------------------------------------------------------------- #
+mask() {
+  local value="$1"
+  if [ -z "$value" ]; then
+    printf ''
+    return 0
+  fi
+  if [ "${#value}" -le 10 ]; then
+    printf '********'
+  else
+    printf '%s…%s' "${value:0:4}" "${value: -4}"
+  fi
+}
+
+choose() {
+  local prompt="$1"
+  shift
+  local total="$#"
+  local index=1 option answer
+  printf '\n%s\n' "$prompt" >&2
+  for option in "$@"; do
+    printf '  %d) %s\n' "$index" "$option" >&2
+    index=$((index + 1))
+  done
+  while :; do
+    read -r -p "Выбор [1-$total]: " answer || die "отменено"
+    if printf '%s' "$answer" | grep -qE '^[0-9]+$' \
+      && [ "$answer" -ge 1 ] && [ "$answer" -le "$total" ]; then
+      CHOICE="$answer"
+      return 0
+    fi
+    printf '  введите число от 1 до %s\n' "$total" >&2
+  done
+}
+
+ask_value() {
+  local var="$1" prompt="$2" default="${3:-}"
+  local current="${!var:-}"
+  if [ -n "$current" ]; then
+    return 0
+  fi
+  local value=""
+  if [ -n "$default" ]; then
+    read -r -p "$prompt [$default]: " value || die "отменено"
+    value="${value:-$default}"
+  else
+    while :; do
+      read -r -p "$prompt: " value || die "отменено"
+      if [ -n "$value" ]; then
+        break
+      fi
+      printf '  значение обязательно\n' >&2
+    done
+  fi
+  printf -v "$var" '%s' "$value"
+}
+
+ask_optional() {
+  local var="$1" prompt="$2"
+  if [ -n "${!var:-}" ]; then
+    return 0
+  fi
+  local value=""
+  read -r -p "$prompt: " value || die "отменено"
+  printf -v "$var" '%s' "$value"
+}
+
+ask_port() {
+  local var="$1" prompt="$2" default="${3:-22}"
+  if [ -n "${!var:-}" ] && [ "${!var}" != "$default" ]; then
+    return 0
+  fi
+  local value=""
+  while :; do
+    read -r -p "$prompt [$default]: " value || die "отменено"
+    value="${value:-$default}"
+    if printf '%s' "$value" | grep -qE '^[0-9]+$' \
+      && [ "$value" -ge 1 ] && [ "$value" -le 65535 ]; then
+      printf -v "$var" '%s' "$value"
+      return 0
+    fi
+    printf '  нужен порт 1-65535\n' >&2
+  done
+}
+
+ask_domain() {
+  if [ -n "$DOMAIN" ]; then
+    return 0
+  fi
+  local value=""
+  while :; do
+    read -r -p "Домен: " value || die "отменено"
+    if printf '%s' "$value" | grep -qE '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$'; then
+      DOMAIN="$value"
+      return 0
+    fi
+    printf '  это не похоже на домен\n' >&2
+  done
+}
+
+ask_token() {
+  while :; do
+    ask_secret BOT_TOKEN "Токен бота от @BotFather"
+    if printf '%s' "$BOT_TOKEN" | grep -qE '^[0-9]{5,}:[A-Za-z0-9_-]{20,}$'; then
+      return 0
+    fi
+    warn "токен не похож на настоящий (ожидается 123456:AA...)"
+    BOT_TOKEN=""
+  done
+}
+
+ask_bot_credentials() {
+  ask_token
+  ask_optional BOT_CHAT_ID "Chat ID (Enter — пропустить, узнаете через /id)"
+}
+
+ask_tunnel() {
+  choose "Как подключить туннель?" \
+    "Токен (ingress в дашборде Cloudflare)" \
+    "tunnel-id + credentials.json (ingress локально)"
+  if [ "$CHOICE" = "1" ]; then
+    ask_secret CF_TUNNEL_TOKEN "Токен cloudflared"
+  else
+    ask_value CF_TUNNEL_ID "Tunnel ID"
+    ask_value CF_CREDENTIALS "Путь к credentials.json" "/root/credentials.json"
+  fi
+}
+
+run_wizard() {
+  printf '\n' >&2
+  log "=== Мастер настройки ==="
+  if [ -f "$CONF_DIR/bot.env" ]; then
+    log "найдена установка: $CONF_DIR/bot.env"
+  fi
+
+  choose "Что делаем?" \
+    "Установить бота" \
+    "Edge-узел через Cloudflare Tunnel" \
+    "Edge-узел с прямым TLS" \
+    "Выбрать модули вручную" \
+    "Обновить бота" \
+    "Удалить приложение"
+
+  case "$CHOICE" in
+    1)
+      DO_BOT=1
+      ask_bot_credentials
+      ;;
+    2)
+      DO_BOT=1; DO_XRAY=1; DO_TUNNEL=1; DO_NGINX=1; DO_UFW=1; DO_FAIL2BAN=1
+      ask_domain
+      ask_port SSH_PORT "SSH-порт" "22"
+      ask_tunnel
+      ask_value XRAY_PATH "xhttp path" "/api/v2/$(gen_hex 8)"
+      if [ -z "$RKN_DOMAIN" ]; then RKN_DOMAIN="$DOMAIN"; fi
+      ask_bot_credentials
+      ;;
+    3)
+      DO_BOT=1; DO_XRAY=1; DO_NGINX=1; DO_TLS=1; DO_UFW=1; DO_FAIL2BAN=1
+      ask_domain
+      ask_value EMAIL "Email для Let's Encrypt"
+      ask_port SSH_PORT "SSH-порт" "22"
+      ask_value XRAY_PATH "xhttp path" "/api/v2/$(gen_hex 8)"
+      if [ -z "$RKN_DOMAIN" ]; then RKN_DOMAIN="$DOMAIN"; fi
+      ask_bot_credentials
+      ;;
+    4)
+      choose "Включить бота?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_BOT=1; fi
+      choose "Xray (VLESS+xhttp)?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_XRAY=1; fi
+      choose "cloudflared tunnel?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_TUNNEL=1; fi
+      choose "nginx (decoy/ACME)?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_NGINX=1; fi
+      choose "TLS (Let's Encrypt)?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_TLS=1; fi
+      choose "ufw?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_UFW=1; fi
+      choose "fail2ban?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_FAIL2BAN=1; fi
+      choose "mtg (MTProto)?" "Да" "Нет"; if [ "$CHOICE" = "1" ]; then DO_MTG=1; fi
+      if [ "$DO_TLS" = "1" ]; then
+        DO_NGINX=1
+        ask_domain
+        ask_value EMAIL "Email для Let's Encrypt"
+      fi
+      if [ "$DO_TUNNEL" = "1" ]; then
+        ask_domain
+        ask_tunnel
+      fi
+      if [ "$DO_XRAY" = "1" ] && [ "$DO_TLS" != "1" ]; then
+        ask_value XRAY_PATH "xhttp path" "/api/v2/$(gen_hex 8)"
+      fi
+      if [ -z "$RKN_DOMAIN" ]; then RKN_DOMAIN="$DOMAIN"; fi
+      if [ "$DO_BOT" = "1" ]; then ask_bot_credentials; fi
+      if [ "$DO_UFW" = "1" ]; then ask_port SSH_PORT "SSH-порт" "22"; fi
+      ;;
+    5)
+      UPDATE_ONLY=1
+      DO_BOT=1
+      ;;
+    6)
+      UNINSTALL=1
+      ;;
+  esac
+
+  if [ "$UPDATE_ONLY" = "0" ] && [ "$UNINSTALL" = "0" ]; then
+    wizard_summary
+  fi
+}
+
+wizard_summary() {
+  local modules=""
+  if [ "$DO_BOT" = "1" ]; then modules="$modules bot"; fi
+  if [ "$DO_XRAY" = "1" ]; then modules="$modules xray"; fi
+  if [ "$DO_TUNNEL" = "1" ]; then modules="$modules tunnel"; fi
+  if [ "$DO_NGINX" = "1" ]; then modules="$modules nginx"; fi
+  if [ "$DO_TLS" = "1" ]; then modules="$modules tls"; fi
+  if [ "$DO_UFW" = "1" ]; then modules="$modules ufw"; fi
+  if [ "$DO_FAIL2BAN" = "1" ]; then modules="$modules fail2ban"; fi
+  if [ "$DO_MTG" = "1" ]; then modules="$modules mtg"; fi
+
+  log "--- Сводка ---"
+  log "модули:$modules"
+  if [ -n "$DOMAIN" ]; then log "домен: $DOMAIN"; fi
+  if [ -n "$RKN_DOMAIN" ]; then log "RKN домен: $RKN_DOMAIN"; fi
+  if [ -n "$EMAIL" ]; then log "email: $EMAIL"; fi
+  log "SSH-порт: $SSH_PORT"
+  if [ -n "$BOT_TOKEN" ]; then log "токен бота: $(mask "$BOT_TOKEN")"; fi
+  if [ -n "$BOT_CHAT_ID" ]; then log "chat_id: $BOT_CHAT_ID"; fi
+  if [ -n "$CF_TUNNEL_TOKEN" ]; then log "tunnel token: $(mask "$CF_TUNNEL_TOKEN")"; fi
+  if [ -n "$CF_TUNNEL_ID" ]; then log "tunnel id: $CF_TUNNEL_ID"; fi
+  if [ -n "$XRAY_PATH" ]; then log "xray path: $XRAY_PATH"; fi
+  confirm "Продолжить?" || die "отменено"
+}
+
 usage() {
   cat <<EOF
 $APP $APP_VERSION — установка srvbot и edge-стека (Ubuntu)
@@ -201,7 +460,7 @@ $APP $APP_VERSION — установка srvbot и edge-стека (Ubuntu)
 Использование:
   sudo ./install.sh [модули] [параметры]
 
-Модули (без флагов ставится только бот):
+Модули (без флагов на терминале запускается мастер настройки):
   --bot              Telegram-бот (server state + /rkn)
   --xray             Xray VLESS+xhttp inbound на 127.0.0.1:$XRAY_PORT
   --tunnel           cloudflared tunnel
@@ -233,6 +492,7 @@ $APP $APP_VERSION — установка srvbot и edge-стека (Ubuntu)
   --mtg-port=PORT      порт mtg (по умолчанию $MTG_PORT)
 
 Прочее:
+  --wizard, -w         мастер настройки (по умолчанию без флагов на TTY)
   --dry-run            показать действия, ничего не менять
   --force, -f          перезаписать существующий bot.env
   --yes, -y            без подтверждений
@@ -263,6 +523,7 @@ while [ "$#" -gt 0 ]; do
     --all) DO_BOT=1; DO_XRAY=1; DO_TUNNEL=1; DO_NGINX=1; DO_UFW=1; DO_FAIL2BAN=1 ;;
     --update) UPDATE_ONLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
+    --wizard|-w) WIZARD=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --force|-f) FORCE=1 ;;
     --yes|-y) ASSUME_YES=1 ;;
@@ -1799,7 +2060,7 @@ install_tunnel() {
   fi
 
   if [ -n "$CF_TUNNEL_TOKEN" ]; then
-    run cloudflared service install "$CF_TUNNEL_TOKEN"
+    run_secret "cloudflared service install <token>" cloudflared service install "$CF_TUNNEL_TOKEN"
     log "cloudflared: сервис по токену; ingress настраивается в дашборде Cloudflare"
     log "  направьте $DOMAIN$XRAY_PATH -> http://127.0.0.1:$XRAY_PORT"
     log "  остальной $DOMAIN -> http://127.0.0.1:$DECOY_PORT"
@@ -2179,6 +2440,24 @@ main() {
   check_os
   log "$APP $APP_VERSION | лог: $LOG_FILE"
 
+  local interactive=0
+  if [ -t 0 ] && [ -t 1 ]; then
+    interactive=1
+  fi
+  local no_modules=0
+  if [ "$DO_BOT$DO_XRAY$DO_TUNNEL$DO_NGINX$DO_TLS$DO_UFW$DO_FAIL2BAN$DO_MTG" = "00000000" ]; then
+    no_modules=1
+  fi
+
+  # No module flags on a terminal: start the wizard. --wizard forces it.
+  if [ "$WIZARD" = "0" ] && [ "$no_modules" = "1" ] && [ "$interactive" = "1" ] \
+    && [ "$UPDATE_ONLY" = "0" ] && [ "$UNINSTALL" = "0" ]; then
+    WIZARD=1
+  fi
+  if [ "$WIZARD" = "1" ] && [ "$UPDATE_ONLY" = "0" ] && [ "$UNINSTALL" = "0" ]; then
+    run_wizard
+  fi
+
   if [ "$UNINSTALL" = "1" ]; then
     uninstall
     exit 0
@@ -2190,9 +2469,8 @@ main() {
     exit 0
   fi
 
-  # Default: install the bot only.
   if [ "$DO_BOT$DO_XRAY$DO_TUNNEL$DO_NGINX$DO_TLS$DO_UFW$DO_FAIL2BAN$DO_MTG" = "00000000" ]; then
-    DO_BOT=1
+    die "не выбрано ни одного модуля: запустите мастер (--wizard) или укажите --bot/--all"
   fi
 
   # --tls needs nginx; --all deliberately does not enable TLS (tunnel already

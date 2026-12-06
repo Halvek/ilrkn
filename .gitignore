@@ -1,0 +1,9 @@
+# Local secrets and runtime artefacts — never commit these
+bot.env
+*.env
+credentials*.json
+*.pem
+*.key
+*.crt
+*.log
+backup-*/
