@@ -420,15 +420,57 @@ def _strip_tags(text):
     return "".join(out)
 
 
-def main_keyboard():
+MENU = [
+    [("🖥 Статус", "status"), ("⚙️ CPU", "cpu"), ("🧠 Память", "mem")],
+    [("💾 Диск", "disk"), ("🌐 Сеть", "net"), ("🔧 Сервисы", "services")],
+    [("⏱ Аптайм", "uptime"), ("📋 Всё", "all"), ("🇷🇺 РКН", "rkn")],
+    [("ℹ️ Помощь", "help")],
+]
+
+COMMANDS = [
+    ("menu", "меню"),
+    ("status", "сводка"),
+    ("cpu", "процессор"),
+    ("mem", "память"),
+    ("disk", "диски"),
+    ("net", "сеть"),
+    ("services", "службы"),
+    ("uptime", "аптайм"),
+    ("all", "всё сразу"),
+    ("rkn", "проверка РКН"),
+    ("id", "мой chat_id"),
+    ("help", "справка"),
+]
+
+
+def menu_keyboard():
+    return {
+        "inline_keyboard": [
+            [{"text": text, "callback_data": action} for text, action in row]
+            for row in MENU
+        ]
+    }
+
+
+def screen_keyboard(action):
     return {
         "inline_keyboard": [
             [
-                {"text": "🔄 Обновить", "callback_data": "status"},
-                {"text": "🇷🇺 РКН", "callback_data": "rkn"},
+                {"text": "🔄 Обновить", "callback_data": action},
+                {"text": "⬅️ Меню", "callback_data": "menu"},
             ]
         ]
     }
+
+
+def set_commands():
+    """Register the native Telegram command menu (the "/" button)."""
+    try:
+        tg("setMyCommands", commands=[
+            {"command": name, "description": desc} for name, desc in COMMANDS
+        ])
+    except Exception as exc:  # noqa: BLE001 - cosmetic, must not block startup
+        print("setMyCommands failed: %s" % exc, file=sys.stderr)
 
 
 # --------------------------------------------------------------------------- #
@@ -723,6 +765,7 @@ def uptime_text():
 def help_text():
     return (
         "🤖 <b>srvbot</b> — состояние сервера\n\n"
+        "/menu — кнопочное меню\n"
         "/status — сводка\n"
         "/cpu — процессор и топ процессов\n"
         "/mem — память\n"
@@ -734,6 +777,15 @@ def help_text():
         "/rkn — проверка блокировки РКН\n"
         "/id — ваш chat_id\n"
         "/help — эта справка"
+    )
+
+
+def welcome_text():
+    return (
+        "🤖 <b>srvbot</b>\n"
+        "Состояние сервера под рукой.\n\n"
+        "Выберите действие кнопкой ниже — или откройте меню команд "
+        "кнопкой <b>/</b>."
     )
 
 
@@ -766,6 +818,28 @@ def rkn_screen(use_cache=True):
         return "⚠️ Не удалось проверить РКН: <code>%s</code>" % h(exc)
 
 
+SCREEN_MAP = {
+    "status": status_text,
+    "cpu": cpu_text,
+    "mem": mem_text,
+    "disk": disk_text,
+    "net": net_text,
+    "services": services_text,
+    "uptime": uptime_text,
+    "all": all_text,
+    "help": help_text,
+}
+
+
+def render(action, use_cache=True):
+    if action == "rkn":
+        return rkn_screen(use_cache=use_cache)
+    func = SCREEN_MAP.get(action)
+    if func is None:
+        return help_text()
+    return func()
+
+
 # --------------------------------------------------------------------------- #
 # Update handling
 # --------------------------------------------------------------------------- #
@@ -774,31 +848,19 @@ def is_allowed(chat_id):
 
 
 def handle_command(chat_id, text, message, user):
-    cmd = text.split()[0].split("@")[0].lower()
-    if cmd in ("/start", "/help"):
-        send(chat_id, help_text(), main_keyboard())
-    elif cmd == "/status":
-        send(chat_id, status_text(), main_keyboard())
-    elif cmd == "/cpu":
-        send(chat_id, cpu_text(), main_keyboard())
-    elif cmd == "/mem":
-        send(chat_id, mem_text(), main_keyboard())
-    elif cmd == "/disk":
-        send(chat_id, disk_text(), main_keyboard())
-    elif cmd == "/net":
-        send(chat_id, net_text(), main_keyboard())
-    elif cmd == "/services":
-        send(chat_id, services_text(), main_keyboard())
-    elif cmd == "/uptime":
-        send(chat_id, uptime_text(), main_keyboard())
-    elif cmd == "/all":
-        send(chat_id, all_text(), main_keyboard())
-    elif cmd == "/rkn":
-        send(chat_id, rkn_screen(use_cache=True), main_keyboard())
-    elif cmd == "/id":
+    cmd = text.split()[0].split("@")[0].lower().lstrip("/")
+    if cmd == "start":
+        send(chat_id, welcome_text(), menu_keyboard())
+    elif cmd == "menu":
+        send(chat_id, "📋 <b>Меню</b>\nВыберите действие:", menu_keyboard())
+    elif cmd == "help":
+        send(chat_id, help_text(), menu_keyboard())
+    elif cmd == "id":
         send(chat_id, id_text(chat_id, user))
+    elif cmd == "rkn" or cmd in SCREEN_MAP:
+        send(chat_id, render(cmd), screen_keyboard(cmd))
     else:
-        send(chat_id, "Неизвестная команда. /help", main_keyboard())
+        send(chat_id, "Неизвестная команда. /menu", menu_keyboard())
 
 
 def handle_callback(callback):
@@ -807,19 +869,19 @@ def handle_callback(callback):
     message = callback.get("message") or {}
     chat_id = (message.get("chat") or {}).get("id")
     message_id = message.get("message_id")
-    user = callback.get("from") or {}
     try:
-        tg("answerCallbackQuery", callback_query_id=callback_id)
+        params = {"callback_query_id": callback_id}
+        if data == "rkn":
+            params["text"] = "Проверяю РКН…"
+        tg("answerCallbackQuery", **params)
     except Exception:  # noqa: BLE001 - a stale callback must not kill the loop
         pass
     if chat_id is None or not is_allowed(chat_id):
         return
-    if data == "status":
-        edit(chat_id, message_id, status_text(), main_keyboard())
-    elif data == "rkn":
-        edit(chat_id, message_id, rkn_screen(use_cache=True), main_keyboard())
-    elif data == "uptime":
-        edit(chat_id, message_id, uptime_text(), main_keyboard())
+    if data == "menu":
+        edit(chat_id, message_id, "📋 <b>Меню</b>\nВыберите действие:", menu_keyboard())
+    elif data == "rkn" or data in SCREEN_MAP:
+        edit(chat_id, message_id, render(data), screen_keyboard(data))
 
 
 def handle_update(update):
@@ -920,6 +982,7 @@ def main():
     if not ALLOWED:
         print("warning: ALLOWED_CHAT_IDS is empty, bot is open to everyone", file=sys.stderr)
 
+    set_commands()
     offset = None
     backoff = 1
     while True:
