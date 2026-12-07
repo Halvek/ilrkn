@@ -1691,7 +1691,7 @@ def check(use_cache=True):
 # --------------------------------------------------------------------------- #
 def _short_node(node):
     name = node.replace(".node.check-host.net", "")
-    labels = {"ru1": "RU-1", "ru2": "RU-2", "ru3": "RU-3", "ru4": "RU-4"}
+    labels = {"ru1": "RU-1", "ru2": "RU-2", "ru3": "RU-3", "ru4": "RU-4", "ru5": "RU-5"}
     return labels.get(name, name)
 
 
